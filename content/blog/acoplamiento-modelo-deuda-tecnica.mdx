@@ -1,0 +1,85 @@
+---
+title: "Por qué el lock-in al modelo es la nueva deuda técnica"
+date: "2026-04-15"
+tag: "filosofía"
+readTime: "8 min"
+excerpt: "Cada abstracción que no puedes reemplazar es una deuda. Los modelos de lenguaje no son la excepción. Cómo diseñar sistemas agnósticos desde el primer commit."
+---
+
+# Por qué el lock-in al modelo es la nueva deuda técnica
+
+Hay una conversación que se repite en casi todos los equipos que adoptan LLMs en producción. Va así:
+
+> "Nuestro pipeline depende de GPT-4-turbo. Salió GPT-5, es diferente, rompió tres evaluaciones. Necesitamos una semana de trabajo para adaptarnos."
+
+O esta variante:
+
+> "Anthropic cambió el modelo de Claude Opus silenciosamente. Nuestro agente de resumen empezó a dar respuestas 40% más cortas sin aviso."
+
+O esta:
+
+> "Google deprecó el endpoint de Gemini Pro con 7 días de aviso. Tuvimos que hacer un hotfix en producción un sábado."
+
+Estas no son anécdotas. Son el patrón de maduración de cualquier tecnología que entra en producción masiva. Y el problema no es que los modelos cambien—van a seguir cambiando. El problema es que la mayoría de los sistemas se construyeron *acoplados* a un modelo específico.
+
+## La deuda técnica clásica, pero con esteroides
+
+La deuda técnica tradicional es local. Está en tu codebase, bajo tu control. Podés pagarla cuando tengas tiempo. El lock-in a un modelo de lenguaje es diferente: **la deuda la gestiona un tercero**, y la fecha de vencimiento la eligen ellos.
+
+Cuando OpenAI cambia el comportamiento de GPT-4, no te envía un PR para revisar. Cuando Anthropic actualiza Claude, no corre tu test suite primero. Tu sistema queda expuesto a cambios externos que no controlás y que a menudo ni siquiera se anuncian claramente.
+
+Esto tiene un nombre en la literatura de sistemas distribuidos: **dependencia de servicio externo no versionada**. En el mundo de las APIs es conocido. En el mundo de los LLMs, lo estamos aprendiendo de la peor forma: en producción.
+
+## Cómo se acumula el lock-in
+
+El lock-in no es una decisión. Es el resultado de no tomar decisiones activas para evitarlo. Así se acumula en la práctica:
+
+**Nivel 1 — Prompts hardcodeados para un modelo específico.** Empezás con `"Eres un asistente útil..."` y terminás con 3.000 tokens de instrucciones finamente calibradas para el comportamiento exacto de Claude 3.5 Sonnet. Cuando sale Claude 4 con distintos defaults, esos prompts no son portables.
+
+**Nivel 2 — Dependencia en formatos de salida propietarios.** Usás tool use de OpenAI, o los `<function_calls>` de Anthropic directamente en tu código. Tu parser espera esa estructura específica.
+
+**Nivel 3 — Memoria acoplada al contexto del modelo.** Construiste tu sistema de memoria sobre la ventana de contexto de un modelo específico (128k de GPT-4o, por ejemplo). Cambiar a un modelo con ventana diferente requiere reescribir la lógica de gestión de memoria.
+
+**Nivel 4 — Evaluaciones construidas sobre comportamiento esperado.** Tus evals asumen que el modelo va a responder de cierta manera. No miden el objetivo de negocio, miden la conformidad con el comportamiento conocido del modelo actual.
+
+En cada nivel, el costo de cambiar de modelo aumenta. Y los cambios externos que forzarán ese cambio son inevitables.
+
+## El principio que no es nuevo
+
+Epicteto lo formuló hace 2.000 años en términos diferentes: *"Algunas cosas dependen de nosotros, otras no."*
+
+Aplicado a sistemas de software: si algo está fuera de tu control, no construyas dependencias directas sobre ello. Construí una capa de abstracción que te aísle de los cambios.
+
+No es un principio de IA. Es ingeniería de software básica que olvidamos aplicar cuando algo es "nuevo y emocionante".
+
+## La solución no es una abstracción mágica
+
+Acá es donde la mayoría de los artículos hacen trampa y proponen un framework que "resuelve" el problema. No voy a hacer eso.
+
+La solución es un conjunto de decisiones de diseño que tomás desde el principio:
+
+**1. Prompts como datos, no como código.** Tus prompts deben vivir en archivos de configuración versionados, probados contra múltiples modelos, con un proceso de evaluación que mida el objetivo de negocio (¿el usuario obtuvo lo que necesitaba?) no el comportamiento del modelo (¿la respuesta tiene exactamente 200 tokens?).
+
+**2. Un contrato entre tu sistema y los modelos.** Define la interfaz: input, output, herramientas disponibles. Cualquier modelo que cumpla ese contrato puede reemplazar a otro. En AgentWorkroom esto se implementa como una capa de adaptadores por proveedor.
+
+**3. Router de modelos.** No hay un "mejor modelo". Hay el modelo más adecuado para cada tarea dado el balance costo/latencia/capacidad. Un router que puede cambiar ese balance sin tocar la lógica de negocio te da flexibilidad estructural.
+
+**4. Cache semántico.** La mejor query al modelo es la que no se envía. Si ya procesaste una consulta similar, reutilizá el resultado. Esto reduce costos, latencia, y —como efecto secundario valioso— reduce tu dependencia de la disponibilidad del proveedor.
+
+**5. Memoria local y portable.** Embeddings, historial de conversación, contexto de proyectos: todo debe vivir en infraestructura que controlás. No en los sistemas de memoria de Anthropic o OpenAI.
+
+## El costo de no hacerlo
+
+Los equipos que ignoran esto suelen terminar en una de dos situaciones:
+
+**A) Parálisis de modelo.** No pueden actualizar porque el costo de adaptación es alto. Se quedan con un modelo que ya no es el mejor para su caso de uso porque el lock-in es real.
+
+**B) Deuda de re-ingeniería.** Cada actualización de modelo forzada se convierte en un sprint de 1-2 semanas para adaptar prompts, parsers, evaluaciones. Eso es tiempo de ingeniería que no va a features.
+
+El mercado de los LLMs no va a estabilizarse pronto. Los modelos van a seguir mejorando, deprecando, cambiando de comportamiento. La pregunta no es *si* vas a tener que cambiar de modelo. Es *cuánto te va a costar* cuando eso pase.
+
+---
+
+*AgentWorkroom implementa estas decisiones como defaults, no como opciones. El router de modelos, el cache semántico y la memoria local no son features que activás: son la arquitectura base.*
+
+*Si estás construyendo sobre un solo modelo hoy, preguntate qué pasa cuando ese modelo cambia la semana que viene. La respuesta a esa pregunta es tu nivel de deuda técnica actual.*

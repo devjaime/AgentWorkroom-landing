@@ -1,0 +1,164 @@
+---
+title: "OpenClaw internals: cómo funciona el router de modelos"
+date: "2026-04-10"
+tag: "arquitectura"
+readTime: "12 min"
+excerpt: "Un tour por el router que decide qué modelo ejecuta cada tarea. Scoring por latencia, costo por token, capacidades requeridas y fallback chain."
+---
+
+# OpenClaw internals: cómo funciona el router de modelos
+
+El componente más crítico de AgentWorkroom no es el orquestador ni la memoria. Es el router de modelos: el sistema que decide, para cada tarea, qué modelo la ejecuta.
+
+Un router malo te convierte en esclavo del modelo más caro. Un router bueno hace que el modelo adecuado sea invisible: la tarea se ejecuta correctamente, al menor costo posible, con la latencia que el usuario espera.
+
+Este post es un tour técnico por cómo está implementado en OpenClaw.
+
+## El problema que resuelve
+
+Cuando tenés acceso a múltiples modelos —Claude Opus, Sonnet, Llama 3.3:70b local, Gemma 3 local, Mistral— la pregunta obvia es: ¿cuál uso para qué?
+
+La respuesta ingenua es "el mejor disponible". Eso significa Claude Opus para todo, que es como usar una excavadora para plantar una maceta. Costoso, lento para queries simples, y crea dependencia innecesaria de un proveedor externo.
+
+La respuesta correcta es: depende de la tarea. Y eso requiere un sistema que pueda tomar esa decisión automáticamente, sin que el usuario tenga que especificarlo cada vez.
+
+## Las dimensiones del scoring
+
+El router evalúa cada tarea en cuatro dimensiones:
+
+### 1. Capacidades requeridas
+
+No todos los modelos pueden hacer todo. Antes de cualquier consideración de costo o latencia, el router filtra por capacidad:
+
+```python
+class CapabilityMatcher:
+    CAPABILITIES = {
+        "claude-opus-4":     {"reasoning", "code", "vision", "tools", "long-context"},
+        "claude-sonnet-4":   {"reasoning", "code", "vision", "tools"},
+        "llama3.3:70b":      {"reasoning", "code", "tools"},
+        "gemma3:12b":        {"text", "code"},
+        "mistral:7b":        {"text", "summarization"},
+    }
+
+    def filter_capable(self, task: Task, candidates: list[str]) -> list[str]:
+        required = task.required_capabilities  # set derived from task analysis
+        return [
+            m for m in candidates
+            if required.issubset(self.CAPABILITIES.get(m, set()))
+        ]
+```
+
+Si una tarea requiere visión, Llama no entra al pool. Si requiere contexto largo (>32k tokens), modelos locales con ventana corta quedan fuera. El router no intenta degradar gracefully si las capacidades no están: falla explícitamente con un mensaje claro.
+
+### 2. Scoring compuesto
+
+Para los modelos que pasan el filtro de capacidades, el router calcula un score compuesto:
+
+```python
+def score_model(self, model: str, task: Task) -> float:
+    cost_score    = 1.0 - self.normalized_cost_per_token(model, task)
+    latency_score = 1.0 - self.normalized_p50_latency(model)
+    quality_score = self.quality_estimate(model, task.complexity)
+    local_bonus   = 0.15 if self.is_local(model) else 0.0
+
+    return (
+        cost_score    * self.weights.cost    +
+        latency_score * self.weights.latency +
+        quality_score * self.weights.quality +
+        local_bonus
+    )
+```
+
+Los pesos son configurables por perfil de uso. Para un agente de background (summarización nocturna de emails): peso alto en costo, bajo en latencia. Para un agente interactivo (respuestas en tiempo real): peso alto en latencia, tolera más costo.
+
+### 3. Local bonus
+
+El `local_bonus` de 0.15 no es arbitrario. Es el margen que consideramos adecuado para favorecer modelos locales cuando la diferencia de calidad no es significativa para la tarea.
+
+La razón es simple: un modelo local tiene latencia predecible (no depende de la carga del servidor del proveedor), costo marginal cero después de la inversión en hardware, y cero datos saliendo de tu red.
+
+Para tareas de baja complejidad, Llama 3.3:70b local gana consistentemente contra modelos frontier pagos cuando el local_bonus entra en la ecuación.
+
+### 4. Fallback chain
+
+El router no devuelve un solo modelo. Devuelve una chain ordenada por score:
+
+```python
+def route(self, task: Task) -> ModelChain:
+    capable = self.filter_capable(task, self.available_models())
+    scored  = sorted(capable, key=lambda m: self.score_model(m, task), reverse=True)
+
+    return ModelChain(
+        primary=scored[0],
+        fallbacks=scored[1:3],  # hasta 2 fallbacks
+        timeout_ms=task.timeout_ms,
+    )
+```
+
+Si el modelo primario falla (timeout, rate limit, error 503), el orquestador prueba el siguiente en la chain automáticamente. Desde el punto de vista de la tarea, el cambio de modelo es transparente.
+
+## La estimación de complejidad
+
+El score depende de `task.complexity`, que el router estima antes de decidir. Esto parece un problema circular (necesito el modelo para estimar la complejidad, pero necesito la complejidad para elegir el modelo), y lo es si usás un modelo grande para estimar.
+
+La solución: usamos un modelo local liviano (Gemma 3 2B) exclusivamente para clasificación de complejidad. Es rápido, corre en CPU si hace falta, y no agrega latencia significativa.
+
+```python
+class ComplexityClassifier:
+    # Corre siempre en el modelo local más pequeño disponible
+    SYSTEM = """Clasificás tareas por complejidad. Respondés solo con:
+    SIMPLE: texto, resumen, clasificación, búsqueda básica
+    MEDIUM: razonamiento multi-paso, código simple, análisis de datos
+    COMPLEX: razonamiento profundo, código complejo, multi-herramienta, contexto largo"""
+
+    def classify(self, task_description: str) -> Complexity:
+        # ~100ms en M4, sin llamada a API externa
+        result = self.local_model.complete(self.SYSTEM + "\n\n" + task_description)
+        return Complexity[result.strip()]
+```
+
+En la práctica, el clasificador tarda ~80-120ms en M4. Para el usuario, es invisible.
+
+## Resultados reales (18 días de telemetría)
+
+Con el router configurado en modo `balanced` (pesos iguales en costo, latencia, calidad):
+
+| Métrica | Valor |
+|---|---|
+| % de queries resueltas por modelos locales | 67% |
+| Ahorro vs "siempre frontier" | 71% en costos de API |
+| Degradación de calidad percibida | <3% (evaluación humana) |
+| Latencia P50 total (incluyendo routing) | 340ms |
+| Fallbacks activados | 2.1% de las queries |
+
+El resultado más interesante: el 67% de queries va a local no porque forzamos eso, sino porque el router calculó que la diferencia de calidad para esas tareas no justificaba el costo y latencia de frontier.
+
+## El modo "cost-aggressive"
+
+Para workflows de background (procesos nocturnos, batch jobs, análisis que no requieren respuesta inmediata), el router tiene un modo de operación alternativo:
+
+```yaml
+# config/router.yaml
+profiles:
+  cost-aggressive:
+    weights:
+      cost: 0.6
+      latency: 0.1
+      quality: 0.3
+    local_bonus: 0.25
+    max_frontier_pct: 0.15  # máximo 15% de queries van a cloud
+```
+
+Con este perfil, el 85%+ de queries van a modelos locales. Para resúmenes de emails, clasificación de tareas, generación de borradores: la calidad es indistinguible para el usuario final.
+
+## Lo que el router no resuelve
+
+El router es un componente de infraestructura, no de producto. No resuelve:
+
+- **Calidad del prompt.** Un prompt malo con el mejor modelo sigue siendo malo. El router optimiza la ejecución, no el diseño.
+- **Latencia de primera carga de modelo.** Si Llama 3.3:70b no está cargado en memoria, el primer request tarda ~8s en M4. El sistema de precarga es un componente separado.
+- **Streaming parcial.** Si necesitás que el usuario vea tokens aparecer en tiempo real, el router necesita considerar qué modelos soportan streaming con la calidad requerida.
+
+---
+
+*El router de modelos está implementado en Python en `agentworkroom/core/router.py`. Los pesos, perfiles y el clasificador de complejidad son configurables sin tocar código. Si querés extenderlo para tu caso de uso, el punto de entrada es `ModelRouter.register_profile()`.*

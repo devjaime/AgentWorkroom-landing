@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180" fill="none">
+  <rect width="180" height="180" rx="40" fill="#0A0A0B"/>
+  <!-- Left bracket -->
+  <path d="M32 44 L18 44 L18 136 L32 136" stroke="#00D9A3" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- Right bracket -->
+  <path d="M148 44 L162 44 L162 136 L148 136" stroke="#00D9A3" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <!-- Gear body -->
+  <circle cx="90" cy="90" r="22" stroke="#F5F5F7" stroke-width="9" fill="none"/>
+  <!-- Gear teeth - 8 directions -->
+  <path d="M90 52 L90 44" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M90 136 L90 128" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M52 90 L44 90" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M136 90 L128 90" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M63.4 63.4 L57.6 57.6" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M122.4 122.4 L116.6 116.6" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M63.4 116.6 L57.6 122.4" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <path d="M122.4 57.6 L116.6 63.4" stroke="#F5F5F7" stroke-width="9" stroke-linecap="round"/>
+  <!-- Center dot -->
+  <circle cx="90" cy="90" r="8" fill="#00D9A3"/>
+</svg>
